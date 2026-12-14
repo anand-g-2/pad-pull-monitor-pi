@@ -35,7 +35,8 @@ from flask import Flask, Response, jsonify, render_template, request, send_from_
 
 from . import camera, store
 from .calibration_routes import calibration_bp, load_roi_info
-from .runner import SNAPSHOT_DIR, StartError, model_label, newest_model, runner
+from .runner import SNAPSHOT_DIR, StartError, load_batch_timer, model_label, newest_model, runner
+from .autostart import autostarter  # startup.json {"mode": "auto"} -> starts monitoring by itself
 
 WATCH_POLL_SECONDS = 0.04
 MAX_TABLE_ROWS = 500
@@ -70,11 +71,13 @@ def index():
 def config():
     """What Start will use: the assigned camera, the saved ROI, the model."""
     return jsonify(camera_index=camera.load_assigned(), test_video=camera.TEST_VIDEO,
-                   roi=load_roi_info(), model=model_label(newest_model()), gpu=GPU_NAME)
+                   roi=load_roi_info(), model=model_label(newest_model()), gpu=GPU_NAME,
+                   batch_timer=load_batch_timer())
 
 
 @app.route("/api/monitor/start", methods=["POST"])
 def start():
+    autostarter.user_started()       # auto mode may restart monitoring again after errors
     try:
         return jsonify(runner.start())
     except StartError as exc:
@@ -83,6 +86,7 @@ def start():
 
 @app.route("/api/monitor/stop", methods=["POST"])
 def stop():
+    autostarter.user_stopped()       # Stop is respected: no auto restart until Start
     return jsonify(runner.stop())
 
 
@@ -93,10 +97,10 @@ def status():
 
 @app.route("/api/monitor/ack", methods=["POST"])
 def acknowledge():
-    batch = (request.get_json(silent=True) or {}).get("batch")
-    if not isinstance(batch, int):
-        return jsonify(error="expected {'batch': <int>}"), 400
-    return jsonify(acknowledged=runner.acknowledge(batch))
+    nc_id = (request.get_json(silent=True) or {}).get("id")
+    if not isinstance(nc_id, int):
+        return jsonify(error="expected {'id': <int>}"), 400
+    return jsonify(acknowledged=runner.acknowledge(nc_id))
 
 
 @app.route("/api/watch")
@@ -163,7 +167,7 @@ def analytics_csv():
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     buf = io.StringIO()
-    cols = ["ts", "source", "batch_no", "pads_in", "pulled", "leftover", "result", "reason", "snapshot"]
+    cols = ["ts", "source", "kind", "batch_no", "pads_in", "pulled", "leftover", "result", "reason", "snapshot"]
     w = csv.writer(buf)
     w.writerow(cols)
     for r in data["rows"]:

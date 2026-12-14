@@ -3,7 +3,8 @@ Disc-pad pull monitor
 =====================
 Watches the oven-exit belt, counts pads per batch, detects the pulling unit,
 and keeps checking the belt AFTER the pulling unit has left.  If a pad is still
-inside the ROI after a pull -> NC (non-conformance).
+inside the ROI after a pull -> NC (non-conformance).  A batch timer also raises
+an NC when no new batch arrives within batch_interval_s + batch_tolerance_s.
 
 Two interchangeable detectors:
   * YOLO (default when --model is given): trained 2-class model, pad + puller
@@ -40,7 +41,10 @@ WORK_W, WORK_H = 960, 540          # all boxes / ROI are handled at this resolut
 # ----------------------------------------------------------------- settings
 @dataclass
 class Cfg:
-    expected_pads: int = 5
+    # batch timer: a new batch is expected about every batch_interval_s; no new
+    # batch within batch_interval_s + batch_tolerance_s of the last one -> NC
+    batch_interval_s: float = 30.0
+    batch_tolerance_s: float = 10.0
     # YOLO
     pad_conf: float = 0.40
     puller_conf_on: float = 0.50
@@ -60,7 +64,6 @@ class Cfg:
     stable_frames: int = 6
     settle_s: float = 0.35
     verify_s: float = 2.0
-    nc_on_count_mismatch: bool = True
 
 
 @dataclass
@@ -178,8 +181,19 @@ class Batch:
     reason: str = ""
 
 
+@dataclass
+class BatchTimeout:
+    """NC: no new batch was detected in time (not a batch itself)."""
+    no: int              # the batch that was expected
+    t: float             # when the timer ran out
+    last_arrival_s: float
+    reason: str = ""
+
+
 class PadPullMonitor:
     APPROACH, PULLING, VERIFY = "WAIT/APPROACH", "PULLING", "POST-PULL CHECK"
+    # batch timer states
+    T_IDLE, T_RUNNING, T_EXPIRED = "idle", "running", "expired"
 
     def __init__(self, detector, roi, fps, cfg=Cfg()):
         self.det, self.roi, self.fps, self.cfg = detector, roi, fps, cfg
@@ -189,14 +203,47 @@ class PadPullMonitor:
         self.batch_max = self.leftover_max = 0
         self.verify_start = self.verify_end = 0
         self.frame_i = 0
+        self.t = 0.0
         self.batches: list[Batch] = []
+        self.timeouts: list[BatchTimeout] = []
         self.cur: Batch | None = None
         self.total_pads = self.total_pulled = self.nc_count = 0
-        self.last_nc_frame = -10**9
+        self.last_nc_frame, self.last_nc_text = -10**9, ""
         self.d = Detections([], None, False, True, 0.0)
+        # batch timer: started by each new batch, NC once if it runs out
+        self.timer_state, self.deadline, self.last_arrival_s = self.T_IDLE, None, None
+        self.arrived = False        # current batch's arrival already seen
+        self.baseline = 0           # pads already on the belt (e.g. a leftover) when waiting
 
-    def update(self, frame):
-        c, t = self.cfg, self.frame_i / self.fps
+    @property
+    def batch_limit_s(self) -> float:
+        return self.cfg.batch_interval_s + self.cfg.batch_tolerance_s
+
+    def time_since_batch(self):
+        """Seconds since the last batch was detected, or None before the first."""
+        return None if self.last_arrival_s is None else max(self.t - self.last_arrival_s, 0.0)
+
+    def time_to_deadline(self):
+        """Seconds until the batch timer runs out, or None if it isn't running."""
+        return max(self.deadline - self.t, 0.0) if self.timer_state == self.T_RUNNING else None
+
+    def stop_batch_timer(self):
+        """The operator acknowledged a 'no new batch' NC: stay stopped until the
+        next batch is detected. Does nothing if a new batch already restarted it."""
+        if self.timer_state == self.T_EXPIRED:
+            self.timer_state = self.T_IDLE
+
+    def _batch_detected(self, t, how):
+        self.arrived = True
+        self.last_arrival_s = t
+        self.timer_state, self.deadline = self.T_RUNNING, t + self.batch_limit_s
+        return f"{t:7.2f}s  batch {len(self.batches) + 1}: detected ({how}), next due within {self.batch_limit_s:.0f} s"
+
+    def update(self, frame, t=None):
+        """t: seconds since start (real time). Omitted -> frame count / fps,
+        which is exact when every frame of a video is processed."""
+        c = self.cfg
+        t = self.t = self.frame_i / self.fps if t is None else t
         self.d = self.det(frame)
         n = len(self.d.pads)
         events = []
@@ -206,7 +253,12 @@ class PadPullMonitor:
             s = self.stable.push(n)
             if s is not None:
                 self.batch_max = max(self.batch_max, s)
+                if not self.arrived and s > self.baseline:
+                    events.append(self._batch_detected(t, f"{s} pads in ROI"))
+                self.baseline = min(self.baseline, s)      # pads removed from the belt
             if puller_now:
+                if not self.arrived:      # pads not seen arriving (e.g. hidden) -> puller counts
+                    events.append(self._batch_detected(t, "puller arrived"))
                 self.cur = Batch(no=len(self.batches) + 1, pads_in=self.batch_max, pull_start_s=t)
                 self.state = self.PULLING
                 events.append(f"{t:7.2f}s  batch {self.cur.no}: puller arrived, {self.batch_max} pads staged")
@@ -232,8 +284,22 @@ class PadPullMonitor:
                     self.cur = Batch(no=len(self.batches) + 1, pads_in=self.leftover_max, pull_start_s=t)
                     self.state = self.PULLING
 
+        if self.timer_state == self.T_RUNNING and t >= self.deadline:
+            events += self._batch_timeout(t)
+
         self.frame_i += 1
         return events
+
+    def _batch_timeout(self, t):
+        no = len(self.batches) + (1 if self.state == self.APPROACH else 2)
+        to = BatchTimeout(no=no, t=t, last_arrival_s=self.last_arrival_s,
+                          reason=f"no new batch within {self.batch_limit_s:.0f} s "
+                                 f"(expected every ~{self.cfg.batch_interval_s:.0f} s)")
+        self.timeouts.append(to)
+        self.timer_state, self.deadline = self.T_EXPIRED, None   # one NC per gap
+        self.nc_count += 1
+        self.last_nc_frame, self.last_nc_text = self.frame_i, f"NC  {to.reason}"
+        return [f"{t:7.2f}s  batch {no}: NC  {to.reason}"]
 
     def _puller_hysteresis(self):
         c = self.cfg
@@ -246,23 +312,20 @@ class PadPullMonitor:
         return self.on_cnt >= c.puller_on_frames
 
     def _close_batch(self, t):
-        c, b = self.cfg, self.cur
+        b = self.cur
         b.leftover = self.leftover_max
-        reasons = []
-        if b.leftover > 0:
-            reasons.append(f"{b.leftover} pad(s) left on belt after pull")
-        if c.nc_on_count_mismatch and b.pads_in != c.expected_pads:
-            reasons.append(f"batch had {b.pads_in} pads, expected {c.expected_pads}")
-        b.result = "NC" if reasons else "OK"
-        b.reason = "; ".join(reasons)
+        b.result = "NC" if b.leftover > 0 else "OK"
+        b.reason = f"{b.leftover} pad(s) left on belt after pull" if b.leftover else ""
         pulled = max(b.pads_in - b.leftover, 0)
         self.total_pads += b.pads_in
         self.total_pulled += pulled
         if b.result == "NC":
             self.nc_count += 1
-            self.last_nc_frame = self.frame_i
+            self.last_nc_frame, self.last_nc_text = self.frame_i, f"NC  batch {b.no}: {b.reason}"
         self.batches.append(b)
         self.batch_max = 0
+        self.arrived = False
+        self.baseline = b.leftover      # pads still on the belt are not the next batch
         self.stable.reset()
         self.state = self.APPROACH
         return [f"{t:7.2f}s  batch {b.no}: {b.result}  pads_in={b.pads_in} pulled={pulled} "
@@ -292,9 +355,8 @@ class PadPullMonitor:
         for k, s in enumerate(lines):
             cv2.putText(small, s, (8, 24 + 28 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
         if self.frame_i - self.last_nc_frame < 3 * self.fps:
-            b = self.batches[-1]
             cv2.rectangle(small, (0, WORK_H - 60), (WORK_W, WORK_H), (0, 0, 255), -1)
-            cv2.putText(small, f"NC  batch {b.no}: {b.reason}", (10, WORK_H - 20),
+            cv2.putText(small, self.last_nc_text, (10, WORK_H - 20),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
         return small
 

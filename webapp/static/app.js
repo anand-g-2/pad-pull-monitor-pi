@@ -109,9 +109,11 @@
     const nc = role(`${prefix}-nc`);
     nc.textContent = t.nc;
     nc.classList.toggle("has-nc", t.nc > 0);
-    role(`${prefix}-batches-sub`).textContent = t.batches ? `${t.ok} OK · ${t.nc} NC` : "";
+    role(`${prefix}-batches-sub`).textContent = t.batches ? `${t.ok} OK · ${t.nc_batches} NC` : "";
     role(`${prefix}-pulled-sub`).textContent = t.left ? `${t.left} left behind` : t.pads ? "none left behind" : "";
-    role(`${prefix}-nc-sub`).textContent = t.batches ? `${t.nc_rate}% of batches` : "";
+    const late = t.timeouts ? `${t.timeouts} late batch${t.timeouts > 1 ? "es" : ""}` : "";
+    role(`${prefix}-nc-sub`).textContent =
+      [t.batches ? `${t.nc_rate}% of batches` : "", late].filter(Boolean).join(" · ");
   }
 
   function drawCharts(prefix, data) {
@@ -130,7 +132,7 @@
       const data = await getJSON("/api/overview");
       fillStats("ov", data.totals);
       drawCharts("ov", data);
-      renderBatchTable(role("ov-nc-table"), data.recent_nc, "No NC batches recorded. 👍", true);
+      renderBatchTable(role("ov-nc-table"), data.recent_nc, "No NCs recorded. 👍", true);
     } catch (err) {
       console.error("overview load failed", err); // keep last values on screen
     }
@@ -166,6 +168,8 @@
         cfg.roi.exists ? `${cfg.roi.polygon.length} corners${cfg.roi.saved_at ? " · saved " + cfg.roi.saved_at : ""}` : "not drawn",
         cfg.roi.exists);
       setSetup("setup-model", cfg.model || "no trained model", !!cfg.model);
+      const bt = cfg.batch_timer;
+      setSetup("setup-timer", `${+bt.interval_s} s + ${+bt.tolerance_s} s tolerance`, true);
       setupReady = (camOk || !!cfg.test_video) && cfg.roi.exists && !!cfg.model;
       renderStatus(status);
     } catch (err) {
@@ -242,6 +246,7 @@
     role("mon-pads-roi").textContent = running ? s.pads_in_roi : "—";
     role("mon-puller").textContent = running ? s.puller_score.toFixed(2) : "—";
     role("mon-fps").textContent = running && s.fps ? `${s.fps} fps` : "—";
+    renderBatchTimer(s, running);
     role("run-batches").textContent = s.batches;
     role("run-pads").textContent = s.pads;
     role("run-pulled").textContent = s.pulled;
@@ -267,6 +272,43 @@
       if (lastBatches !== -1 && currentPage === "overview") loadOverview();
       if (lastBatches !== -1 && currentPage === "analytics") loadAnalytics();
       lastBatches = s.batches;
+    }
+  }
+
+  // ============================== Batch timer card ==============================
+  function mmss(sec) {
+    const v = Math.max(0, Math.floor(sec));
+    return `${String(Math.floor(v / 60)).padStart(2, "0")}:${String(v % 60).padStart(2, "0")}`;
+  }
+
+  function renderBatchTimer(s, running) {
+    const card = role("bt-card"), bar = role("bt-live-bar"), note = role("bt-live-note");
+    const limit = s.batch_limit_s, since = s.since_batch;
+    role("bt-live-limit").textContent = limit ? `· limit ${+limit} s` : "";
+    const late = running && s.batch_timer === "expired";
+    card.classList.toggle("bt-late", late);
+    card.classList.toggle("bt-stopped", running && s.batch_timer === "idle" && since !== null);
+    if (!running) {
+      role("bt-live-time").textContent = "--:--";
+      bar.style.width = "0%";
+      note.textContent = "Starts when monitoring starts.";
+      return;
+    }
+    if (since === null) {            // no batch since Start
+      role("bt-live-time").textContent = "--:--";
+      bar.style.width = "0%";
+      note.textContent = "Waiting for the first batch.";
+      return;
+    }
+    role("bt-live-time").textContent = mmss(since);
+    bar.style.width = `${Math.min(100, (100 * since) / limit)}%`;
+    if (s.batch_timer === "running") {
+      note.textContent = `Next batch due within ${Math.ceil(s.next_batch_in)} s`
+        + (since > s.batch_interval_s ? " (later than usual)" : "");
+    } else if (late) {
+      note.textContent = `Overdue by ${mmss(since - limit)} - NC raised`;
+    } else {
+      note.textContent = "Stopped (NC acknowledged) - restarts at the next batch.";
     }
   }
 
@@ -337,12 +379,20 @@
       hideNcModal();
       return;
     }
-    const key = `${s.started_at}/${nc.batch}`;
+    const key = `${s.started_at}/${nc.id}`;
     if (key === dismissedNcKey) return;
     if (key === shownNcKey && !ncModal.hidden) return;
     shownNcKey = key;
-    role("nc-reason").textContent = `Batch ${nc.batch} at ${nc.time}: ${nc.reason}.`;
-    role("nc-detail").textContent = `Pads in batch: ${nc.pads_in} · left behind: ${nc.leftover}`;
+    const late = nc.kind === "timeout";
+    role("nc-title").textContent = late ? "No new batch arrived in time" : "Pad left on the belt after the pull";
+    role("nc-reason").textContent = late
+      ? `At ${nc.time}: batch ${nc.batch} not detected - ${nc.reason}.`
+      : `Batch ${nc.batch} at ${nc.time}: ${nc.reason}.`;
+    role("nc-detail").textContent = late ? "" : `Pads in batch: ${nc.pads_in} · left behind: ${nc.leftover}`;
+    role("nc-hint").textContent = (late
+      ? "Check why the line stopped sending batches. The batch timer stays stopped after this alert closes, and starts again when the next batch is detected."
+      : "Remove the pad left on the belt before the next batch arrives.")
+      + ` This alert closes by itself in ${NC_AUTO_CLOSE_S} s; the NC stays in the records.`;
     const img = role("nc-snapshot");
     if (nc.snapshot) {
       // the snapshot is written in the background, so retry briefly if it isn't on disk yet
@@ -365,10 +415,10 @@
     const nc = status.last_nc;
     hideNcModal();
     if (!nc) return;
-    dismissedNcKey = `${status.started_at}/${nc.batch}`;
+    dismissedNcKey = `${status.started_at}/${nc.id}`;
     try {
       await getJSON("/api/monitor/ack", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ batch: nc.batch }),
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: nc.id }),
       });
     } catch (err) {
       // the alert stays closed on this screen; the NC is still in the records
@@ -461,7 +511,10 @@
   // ============================== Start ==============================
   updateFields();
   loadConfig();
-  loadOverview();
+  // open on the page named in the address, e.g. http://localhost:5050/#live (kiosk start-up)
+  const startPage = location.hash.slice(1);
+  if (startPage && startPage !== "overview" && [...pages].some((p) => p.dataset.page === startPage)) showPage(startPage);
+  else loadOverview();
   pollStatus();
   setInterval(pollStatus, STATUS_POLL_MS);
 })();

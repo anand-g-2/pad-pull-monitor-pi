@@ -84,6 +84,64 @@
     }
   }
 
+  // ============================== Batch timer ==============================
+  // No camera needed: editable even while monitoring runs (the new limit then
+  // applies from the next batch detection).
+  const btForm = q("bt-form");
+  const btInterval = q("bt-interval");
+  const btTolerance = q("bt-tolerance");
+  const btStatus = q("bt-status");
+
+  function btSetStatus(msg, cls) {
+    btStatus.textContent = msg || "";
+    btStatus.className = "calib-panel-status" + (cls ? " " + cls : "");
+  }
+
+  function btUpdateLimit() {
+    const i = parseFloat(btInterval.value), t = parseFloat(btTolerance.value);
+    q("bt-limit").textContent = Number.isFinite(i) && Number.isFinite(t) ? `${+(i + t).toFixed(1)} s` : "—";
+  }
+
+  async function loadBatchTimer() {
+    try {
+      const bt = await api("/api/calibration/batch-timer");
+      btInterval.value = bt.interval_s;
+      btTolerance.value = bt.tolerance_s;
+      btUpdateLimit();
+      if (bt.error) btSetStatus(bt.error, "is-error");
+      else btSetStatus(bt.saved_at ? `Saved ${bt.saved_at}` : "Using the default (not saved yet).");
+    } catch (err) {
+      btSetStatus(err.message, "is-error");
+    }
+  }
+
+  btInterval.addEventListener("input", btUpdateLimit);
+  btTolerance.addEventListener("input", btUpdateLimit);
+  btForm.addEventListener("submit", async (evt) => {
+    evt.preventDefault();
+    const interval = parseFloat(btInterval.value), tolerance = parseFloat(btTolerance.value);
+    if (!(interval >= 1 && interval <= 3600)) return btSetStatus("Time between batches must be 1-3600 s.", "is-error");
+    if (!(tolerance >= 0 && tolerance <= 3600)) return btSetStatus("Tolerance must be 0-3600 s.", "is-error");
+    q("bt-save").disabled = true;
+    try {
+      const bt = await api("/api/calibration/batch-timer", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ interval_s: interval, tolerance_s: tolerance }),
+      });
+      btInterval.value = bt.interval_s;
+      btTolerance.value = bt.tolerance_s;
+      btUpdateLimit();
+      const status = await api("/api/monitor/status").catch(() => ({}));
+      const live = ["running", "starting", "reconnecting"].includes(status.state);
+      btSetStatus(`Saved ${bt.saved_at}.` + (live ? " Applies from the next batch detection." : ""), "is-ok");
+      notifyConfigChanged();
+    } catch (err) {
+      btSetStatus(err.message, "is-error");
+    } finally {
+      q("bt-save").disabled = false;
+    }
+  });
+
   // ============================== Camera assignment ==============================
   async function refreshAssignment() {
     const dev = await api("/api/calibration/device");
@@ -459,7 +517,7 @@
   async function onShow() {
     state.visible = true;
     showError("");
-    await loadSavedRoi();
+    await Promise.all([loadSavedRoi(), loadBatchTimer()]);
     try {
       const status = await api("/api/monitor/status");
       if (["running", "starting", "reconnecting"].includes(status.state)) {

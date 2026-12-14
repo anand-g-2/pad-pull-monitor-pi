@@ -17,6 +17,7 @@ Only one monitor runs at a time (one camera, one belt).
 from __future__ import annotations
 
 import glob
+import json
 import os
 import queue
 import sys
@@ -37,6 +38,7 @@ from . import camera, camera_session, store  # noqa: E402
 
 SNAPSHOT_DIR = Path(__file__).resolve().parent / "snapshots"
 ROI_FILE = PROJECT_DIR / "roi.json"
+BATCH_TIMER_FILE = PROJECT_DIR / "batch_timer.json"     # set on the Calibration page
 JPEG_QUALITY = 80
 READ_FAILS_BEFORE_RECONNECT = 15
 RECONNECT_WINDOW_S = 30.0
@@ -72,6 +74,21 @@ def model_label(path: str | None) -> str | None:
     return f"{p.parent.parent.name} (TensorRT)" if path.endswith(".engine") else p.parent.parent.name
 
 
+def load_batch_timer() -> dict:
+    """Batch timer settings: batch_timer.json if saved, else Cfg's defaults."""
+    d = monitor.Cfg()
+    out = {"interval_s": d.batch_interval_s, "tolerance_s": d.batch_tolerance_s, "saved_at": None}
+    try:
+        data = json.loads(BATCH_TIMER_FILE.read_text())
+        out.update(interval_s=float(data["interval_s"]), tolerance_s=float(data["tolerance_s"]),
+                   saved_at=data.get("saved_at"))
+    except FileNotFoundError:
+        pass
+    except (ValueError, KeyError, TypeError) as exc:
+        out["error"] = f"batch_timer.json is unreadable ({exc}) - using the defaults"
+    return out
+
+
 class StartError(Exception):
     pass
 
@@ -89,22 +106,26 @@ class LatestFrameReader:
 
     read() returns (False, None) after a failed camera read, or when no new
     frame arrives within `timeout`, so the runner's reconnect logic works as
-    before."""
+    before. After a good read, `last_ts` is the frame's time in seconds: the
+    video position for a test video (cap.timestamp()), else the clock."""
 
     def __init__(self, cap, timeout: float = 2.0):
         self.cap, self.timeout = cap, timeout
         self._cond = threading.Condition()
         self._frame, self._ok, self._new, self._running = None, True, False, True
+        self._ts = self.last_ts = 0.0
+        self._clock = getattr(cap, "timestamp", time.monotonic)
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
     def _loop(self):
         while self._running:
             ok, frame = self.cap.read()
+            ts = self._clock()
             with self._cond:
                 self._ok, self._new = ok, True
                 if ok:
-                    self._frame = frame
+                    self._frame, self._ts = frame, ts
                 self._cond.notify()
             if not ok:
                 time.sleep(0.05)        # don't spin on a dead camera
@@ -114,7 +135,10 @@ class LatestFrameReader:
             if not self._cond.wait_for(lambda: self._new, self.timeout):
                 return False, None
             self._new = False
-            return (True, self._frame) if self._ok else (False, None)
+            if not self._ok:
+                return False, None
+            self.last_ts = self._ts
+            return True, self._frame
 
     def release(self):
         self._running = False
@@ -129,6 +153,8 @@ class MonitorRunner:
         self._stop = threading.Event()
         self.frame: bytes | None = None
         self.seq = 0
+        self._mon = None            # the running PadPullMonitor (for acknowledge)
+        self._nc_id = 0
         self._status = self._idle_status()
         self._writes: queue.Queue = queue.Queue()
         threading.Thread(target=self._writer, daemon=True).start()
@@ -138,7 +164,9 @@ class MonitorRunner:
         return {"state": "idle", "camera_index": None, "model": None, "started_at": None,
                 "error": None, "notice": None, "monitor_state": None, "pads_in_roi": 0,
                 "puller_score": 0.0, "batches": 0, "pads": 0, "pulled": 0, "nc": 0,
-                "fps": 0.0, "events": [], "last_nc": None}
+                "fps": 0.0, "events": [], "last_nc": None,
+                "batch_timer": "idle", "next_batch_in": None, "since_batch": None,
+                "batch_limit_s": None, "batch_interval_s": None}
 
     # ---------------------------------------------------------------- control
     def is_running(self) -> bool:
@@ -183,13 +211,24 @@ class MonitorRunner:
             s["events"] = list(s["events"])
             return s
 
-    def acknowledge(self, batch_no: int) -> bool:
+    def apply_batch_timer(self, interval_s: float, tolerance_s: float) -> None:
+        """New settings while monitoring runs: a timer already running keeps its
+        deadline; the new limit applies from the next batch detection."""
+        mon = self._mon
+        if mon is not None and self.is_running():
+            mon.cfg.batch_interval_s, mon.cfg.batch_tolerance_s = interval_s, tolerance_s
+
+    def acknowledge(self, nc_id: int) -> bool:
+        """Close the NC alert. For a 'no new batch' NC this also stops the batch
+        timer until the next batch is detected."""
         with self._lock:
             nc = self._status.get("last_nc")
-            if nc and nc["batch"] == batch_no:
-                nc["acknowledged"] = True
-                return True
-            return False
+            if not nc or nc["id"] != nc_id:
+                return False
+            nc["acknowledged"] = True
+            if nc["kind"] == "timeout" and self._mon is not None:
+                self._mon.stop_batch_timer()
+            return True
 
     def _set(self, **kw):
         with self._lock:
@@ -244,6 +283,8 @@ class MonitorRunner:
         cap = None
         try:
             cfg = monitor.Cfg()
+            bt = load_batch_timer()
+            cfg.batch_interval_s, cfg.batch_tolerance_s = bt["interval_s"], bt["tolerance_s"]
             roi = monitor.roi_mask(str(ROI_FILE))
             det = monitor.YoloDetector(model, roi, cfg)     # loading the model can take a while cold
 
@@ -257,7 +298,9 @@ class MonitorRunner:
                                  "resolution/format and USB port. Results may be unreliable.")
                 self._event(f"WARNING: camera delivers only {fps:.1f} fps")
             cap = LatestFrameReader(cap)
-            mon = monitor.PadPullMonitor(det, roi, fps, cfg)
+            mon = self._mon = monitor.PadPullMonitor(det, roi, fps, cfg)
+            self._set(batch_limit_s=mon.batch_limit_s)
+            t0 = prev_ts = None
             run_id = uuid.uuid4().hex
             label = f"Camera {index}" if not camera.TEST_VIDEO else f"Test video ({Path(camera.TEST_VIDEO).name})"
             self._set(state="running")
@@ -281,8 +324,11 @@ class MonitorRunner:
                     continue
                 fails = 0
 
-                n_before = len(mon.batches)
-                events = mon.update(frame)
+                if t0 is None or cap.last_ts < prev_ts:  # first frame, or a reconnect restarted the clock
+                    t0 = cap.last_ts - mon.t
+                prev_ts = cap.last_ts
+                n_before, to_before = len(mon.batches), len(mon.timeouts)
+                events = mon.update(frame, t=cap.last_ts - t0)
                 vis = mon.draw(frame, hud=False)   # stats live in the side panel
                 ok_jpg, jpg = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
                 if ok_jpg:
@@ -290,6 +336,8 @@ class MonitorRunner:
                         self.frame, self.seq = jpg.tobytes(), self.seq + 1
                 for b in mon.batches[n_before:]:
                     self._record(run_id, label, b, vis)
+                for to in mon.timeouts[to_before:]:
+                    self._record_timeout(run_id, label, to, vis)
 
                 n_fps += 1
                 now = time.perf_counter()
@@ -298,7 +346,10 @@ class MonitorRunner:
                     s.update(monitor_state=mon.state, pads_in_roi=len(mon.d.pads),
                              puller_score=round(float(mon.d.puller_score), 2),
                              batches=len(mon.batches), pads=mon.total_pads,
-                             pulled=mon.total_pulled, nc=mon.nc_count)
+                             pulled=mon.total_pulled, nc=mon.nc_count,
+                             batch_timer=mon.timer_state, next_batch_in=mon.time_to_deadline(),
+                             since_batch=mon.time_since_batch(), batch_limit_s=mon.batch_limit_s,
+                             batch_interval_s=cfg.batch_interval_s)
                     if now - t_fps >= 1.0:
                         rate = n_fps / (now - t_fps)
                         s["fps"], t_fps, n_fps = round(rate, 1), now, 0
@@ -328,21 +379,35 @@ class MonitorRunner:
         snap = f"nc_{now:%Y%m%d_%H%M%S}_{run_id[:6]}_b{b.no}.jpg" if b.result == "NC" else None
         pulled = max(b.pads_in - b.leftover, 0)
         self._writes.put((snap, vis.copy() if snap else None,
-                          (run_id, label, b.no, b.pads_in, pulled, b.leftover, b.result, b.reason, snap, now)))
+                          (run_id, label, b.no, b.pads_in, pulled, b.leftover, b.result, b.reason, snap, now),
+                          "batch"))
         if b.result == "NC":
-            with self._lock:
-                self._status["last_nc"] = {"batch": b.no, "reason": b.reason, "snapshot": snap,
-                                           "pads_in": b.pads_in, "leftover": b.leftover,
-                                           "time": now.strftime("%H:%M:%S"), "acknowledged": False}
+            self._raise_nc("batch", b.no, b.reason, snap, now, pads_in=b.pads_in, leftover=b.leftover)
+
+    def _record_timeout(self, run_id, label, to, vis):
+        """NC: no new batch within the batch timer's limit."""
+        now = datetime.now()
+        snap = f"nc_{now:%Y%m%d_%H%M%S}_{run_id[:6]}_late{to.no}.jpg"
+        self._writes.put((snap, vis.copy(), (run_id, label, to.no, 0, 0, 0, "NC", to.reason, snap, now),
+                          "timeout"))
+        self._raise_nc("timeout", to.no, to.reason, snap, now)
+
+    def _raise_nc(self, kind, batch_no, reason, snap, now, pads_in=0, leftover=0):
+        with self._lock:
+            self._nc_id += 1
+            self._status["last_nc"] = {"id": self._nc_id, "kind": kind, "batch": batch_no,
+                                       "reason": reason, "snapshot": snap, "pads_in": pads_in,
+                                       "leftover": leftover, "time": now.strftime("%H:%M:%S"),
+                                       "acknowledged": False}
 
     def _writer(self):
         while True:
-            snap, img, row = self._writes.get()
+            snap, img, row, kind = self._writes.get()
             try:
                 if snap:
                     SNAPSHOT_DIR.mkdir(exist_ok=True)
                     cv2.imwrite(str(SNAPSHOT_DIR / snap), img)
-                store.record_batch(*row[:-1], ts=row[-1])
+                store.record_batch(*row[:-1], ts=row[-1], kind=kind)
             except Exception as exc:  # never lose the thread over one bad write
                 self._event(f"could not save batch {row[2]}: {exc}")
             finally:

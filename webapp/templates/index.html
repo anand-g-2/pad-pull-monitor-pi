@@ -79,7 +79,7 @@
               <div class="stat-sub" data-role="ov-pulled-sub"></div>
             </div>
             <div class="stat-card stat-card-nc">
-              <div class="stat-label"><svg viewBox="0 0 24 24" class="stat-icon"><path d="M12 3 2 20h20L12 3z" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linejoin="round"/><path d="M12 10v4M12 17v.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>NC BATCHES</div>
+              <div class="stat-label"><svg viewBox="0 0 24 24" class="stat-icon"><path d="M12 3 2 20h20L12 3z" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linejoin="round"/><path d="M12 10v4M12 17v.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>NC</div>
               <div class="stat-value" data-role="ov-nc">—</div>
               <div class="stat-sub" data-role="ov-nc-sub"></div>
             </div>
@@ -109,7 +109,7 @@
           </div>
 
           <div class="table-card">
-            <div class="chart-head"><h3>Recent NC batches <span class="chart-head-sub">latest 8, any day</span></h3></div>
+            <div class="chart-head"><h3>Recent NCs <span class="chart-head-sub">latest 8, any day</span></h3></div>
             <div data-role="ov-nc-table"></div>
           </div>
         </section>
@@ -130,6 +130,7 @@
                 <span class="setup-item" data-role="setup-camera"><b>Camera</b> <span>—</span></span>
                 <span class="setup-item" data-role="setup-roi"><b>ROI</b> <span>—</span></span>
                 <span class="setup-item" data-role="setup-model"><b>Model</b> <span>—</span></span>
+                <span class="setup-item" data-role="setup-timer"><b>Batch timer</b> <span>—</span></span>
                 <button type="button" class="link-btn" data-role="goto-calibration">Change in Calibration →</button>
               </div>
               <div class="station-controls">
@@ -152,6 +153,13 @@
             </section>
 
             <aside class="live-side">
+              <div class="side-card bt-card" data-role="bt-card">
+                <h3>Batch timer <span class="chart-head-sub" data-role="bt-live-limit"></span></h3>
+                <div class="bt-time" data-role="bt-live-time">--:--</div>
+                <div class="bt-sub">since the last batch</div>
+                <div class="bt-bar"><i data-role="bt-live-bar"></i></div>
+                <div class="bt-note" data-role="bt-live-note">Starts when monitoring starts.</div>
+              </div>
               <div class="side-card">
                 <h3>Current state</h3>
                 <div class="state-chip" data-role="mon-state">—</div>
@@ -209,7 +217,7 @@
             <div class="stat-card"><div class="stat-label">BATCHES</div><div class="stat-value" data-role="an-batches">—</div><div class="stat-sub" data-role="an-batches-sub"></div></div>
             <div class="stat-card"><div class="stat-label">PADS COUNTED</div><div class="stat-value" data-role="an-pads">—</div></div>
             <div class="stat-card"><div class="stat-label">PADS PULLED</div><div class="stat-value" data-role="an-pulled">—</div><div class="stat-sub" data-role="an-pulled-sub"></div></div>
-            <div class="stat-card stat-card-nc"><div class="stat-label">NC BATCHES</div><div class="stat-value" data-role="an-nc">—</div><div class="stat-sub" data-role="an-nc-sub"></div></div>
+            <div class="stat-card stat-card-nc"><div class="stat-label">NC</div><div class="stat-value" data-role="an-nc">—</div><div class="stat-sub" data-role="an-nc-sub"></div></div>
           </div>
 
           <div class="chart-panels">
@@ -301,6 +309,20 @@
                 </dl>
                 <p class="calib-hint calib-hint-gap">Shown in yellow on the live preview. Every save keeps the previous ROI in <code>roi_backups/</code> and the frame it was drawn on in <code>roi_reference.jpg</code>.</p>
               </div>
+              <div class="calib-panel">
+                <h3>Batch timer</h3>
+                <form data-role="bt-form" novalidate>
+                  <label class="calib-field"><span>Time between batches</span>
+                    <input type="number" data-role="bt-interval" min="1" max="3600" step="1" required>
+                    <em class="calib-unit">s</em></label>
+                  <label class="calib-field"><span>Tolerance</span>
+                    <input type="number" data-role="bt-tolerance" min="0" max="3600" step="1" required>
+                    <em class="calib-unit">s</em></label>
+                  <p class="calib-hint">NC if no new batch is detected within <b data-role="bt-limit">—</b> of the previous one.</p>
+                  <button type="submit" class="btn btn-primary calib-panel-btn" data-role="bt-save">Save batch timer</button>
+                </form>
+                <div class="calib-panel-status" data-role="bt-status"></div>
+              </div>
             </div>
           </div>
         </section>
@@ -314,12 +336,12 @@
     <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="nc-modal-title">
       <div class="modal-header">
         <span class="nc-chip">NC</span>
-        <h2 id="nc-modal-title">Pad left on the belt after the pull</h2>
+        <h2 id="nc-modal-title" data-role="nc-title">Pad left on the belt after the pull</h2>
       </div>
       <p class="modal-reason" data-role="nc-reason"></p>
       <p class="modal-pours" data-role="nc-detail"></p>
       <img class="nc-snapshot" data-role="nc-snapshot" alt="annotated frame at the moment of the NC" hidden>
-      <p class="modal-hint">Remove the pad left on the belt before the next batch arrives, otherwise the next batch will also be counted wrong. This alert closes by itself in 5 s; the NC stays in the records.</p>
+      <p class="modal-hint" data-role="nc-hint"></p>
       <div class="error-text" data-role="nc-error" hidden></div>
       <div class="modal-actions">
         <button type="button" class="btn btn-primary" data-role="nc-ack-btn">OK</button>

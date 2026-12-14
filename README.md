@@ -7,7 +7,7 @@ Batches of **5 disc pads** leave the oven on a mesh belt and stop at a proximity
 - **counts the pads**, per batch and in total;
 - **counts the batches**;
 - keeps watching **after the pulling unit has left the frame**. If any pad is still inside the region of interest (ROI), it raises an **NC (non-conformance)** with a snapshot;
-- also raises an NC when a batch doesn't contain exactly 5 pads (for example, a leftover pad from the previous pull plus a new batch).
+- raises an NC when **no new batch arrives in time**: batches come about every 30 s, so if no new batch is detected within 40 s (30 s + 10 s tolerance) of the previous one, that is an NC. The pad count per batch is recorded but is not checked (a batch doesn't have to have 5 pads).
 
 It runs as a **web application** with four pages: Overview, Live Monitoring, Analytics and Calibration. Detection uses a **YOLO11n model** trained on this line (classes `pad` and `puller`). On NVIDIA GPUs it can be sped up with **TensorRT**.
 
@@ -44,10 +44,12 @@ The state machine runs once per batch:
 
 | State | What happens |
 |---|---|
-| **WAIT / APPROACH** | Pads arrive from the oven. The batch size is the highest pad count that stays the same for 6 frames in a row. |
+| **WAIT / APPROACH** | Pads arrive from the oven. When they are first seen in the ROI (6 frames in a row), the batch is **detected** and the batch timer restarts. The batch size is the highest pad count that stays the same for 6 frames in a row. |
 | **PULLING** | The pulling unit is in view. Nothing is counted while it is there. |
 | **POST-PULL CHECK** | Starts 0.35 s after the puller leaves and lasts 2 s. Any pad still in the ROI (seen for 6 frames in a row) means **NC: pad left on belt after pull**. |
-| → back to WAIT | The batch is stored as OK or NC. A batch whose size isn't 5 is also NC. |
+| → back to WAIT | The batch is stored as OK or NC. |
+
+**Batch timer.** Each detected batch starts a 40 s timer (`batch_interval_s` 30 + `batch_tolerance_s` 10). If the puller arrives before the pads were seen, that counts as the detection. If the timer runs out before the next batch is detected, the app raises one **NC: no new batch in time** and the timer stops. It starts again when the next batch is detected. Once that NC pop-up closes, the timer stays stopped until then. The timer doesn't run until the first batch after **Start**, and the Live page shows the time left under **Next batch due**. It runs on real time (the camera clock, or the video time in test mode).
 
 All timings are in seconds. The app measures the camera's real frame rate, so the timings stay correct whatever the camera delivers.
 
@@ -240,10 +242,12 @@ Redo the calibration whenever the camera is moved, bumped or replaced. You can c
 
 ### NC alert
 
-When an NC happens, a red pop-up appears on **any** page. It shows the batch, the reason and a snapshot.
+When an NC happens, a red pop-up appears on **any** page. It shows the batch, the reason and a snapshot. There are two kinds:
 
-1. Remove the pad left on the belt **before the next batch arrives**. Otherwise the next batch is also counted wrong (6 pads → NC).
-2. The pop-up closes by itself after 5 seconds (click **OK** to close it sooner). The NC stays in the records.
+- **Pad left on the belt after the pull:** remove the pad before the next batch arrives.
+- **No new batch arrived in time:** check why the line stopped. The batch timer stays stopped until the next batch is detected.
+
+The pop-up closes by itself after 5 seconds (or sooner with **OK**); the NC stays in the records. In Overview and Analytics, "no new batch" NCs count as NCs but not as batches (the NC card shows them as "late batches"), and the CSV marks them `kind = timeout`.
 
 ### Overview and Analytics
 
@@ -324,8 +328,8 @@ These are in `monitor.py`, in the `Cfg` class.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `expected_pads` | 5 | Pads per batch; any other count gives an NC |
-| `nc_on_count_mismatch` | True | Set to False to judge only on leftover pads |
+| `batch_interval_s` | 30 | Usual time between one batch entering the ROI and the next |
+| `batch_tolerance_s` | 10 | Extra time allowed; no new batch within `batch_interval_s + batch_tolerance_s` (40 s) gives an NC |
 | `pad_conf` | 0.40 | Minimum YOLO confidence for a pad |
 | `puller_conf_on` / `puller_conf_off` | 0.50 / 0.25 | Confidence for "puller arrived" / "puller left" |
 | `puller_on_frames` / `puller_off_frames` | 2 / 3 | Frames needed to confirm the puller arrived / left |
@@ -410,7 +414,8 @@ Monitor results on the full recordings (both `.pt` and TensorRT give identical d
 |---|---|
 | Recording 1 | 7 batches, 35 pads, all OK |
 | Recording 2 | 6 batches, 30 pads, all OK (7th cut off by the end of the file) |
-| Simulated missed pad | NC raised for the affected batch ("1 pad left on belt after pull"), plus NC on the next batch (wrong count) |
+| Simulated missed pad | NC raised for the affected batch ("1 pad left on belt after pull") |
+| Simulated 60 s line stop (recording 2) | One NC "no new batch within 40 s", 40 s after the last batch; timer restarts with the next batch. No timer NCs on the normal recordings (gaps there are 14–24 s). |
 
 **NCNN (for the Raspberry Pi).** Scored on the 267 validation images at the monitor's thresholds (pad 0.40, puller 0.50, IoU 0.5), on the PC's CPU (i7-10750H):
 
@@ -427,9 +432,9 @@ The monitor with NCNN 544x960 on the full recordings, at the camera's 15 fps and
 
 | Processing rate | Recording 1 | Recording 2 | Simulated missed pad |
 |---|---|---|---|
-| 15 fps | 7 OK | 6 OK | NC caught (+ count NC on the next batch) |
-| 7.5 fps | 7 OK | 6 OK | NC caught (+ count NC on the next batch) |
-| 5 fps | 7 OK | 6 OK | NC caught (+ count NC on the next batch) |
+| 15 fps | 7 OK | 6 OK | NC caught |
+| 7.5 fps | 7 OK | 6 OK | NC caught |
+| 5 fps | 7 OK | 6 OK | NC caught |
 | 3 fps | 7 OK | 6 OK | NC caught |
 
 The OK/NC logic holds down to 3 fps. **Pi speed has not been measured** (no Pi was available). A rough estimate for a Pi 5 is 120–150 ms per frame for the model alone, so about 4–6 fps for the whole monitor with the browser running on the same Pi. That is enough by the table above. A Pi 4 is roughly 3x slower and would need the 640 model. Check the fps on the Live page on the actual Pi; below about 3 fps, use the 640 model.

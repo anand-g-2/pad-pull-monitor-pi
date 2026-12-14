@@ -2,7 +2,8 @@
 webapp/store.py
 
 SQLite store for batch results. One row per judged batch (OK or NC), written
-by webapp/runner.py the moment PadPullMonitor closes a batch. The Overview and
+by webapp/runner.py the moment PadPullMonitor closes a batch, plus one row
+(kind='timeout', result NC) whenever no new batch arrived in time. The Overview and
 Analytics pages read from here.
 
 Timestamps are local wall-clock time ("YYYY-MM-DD HH:MM:SS") at the moment the
@@ -35,7 +36,8 @@ CREATE TABLE IF NOT EXISTS batches (
     leftover INTEGER NOT NULL,
     result TEXT NOT NULL,          -- 'OK' or 'NC'
     reason TEXT,
-    snapshot TEXT                  -- file name in webapp/snapshots/ (NC only)
+    snapshot TEXT,                 -- file name in webapp/snapshots/ (NC only)
+    kind TEXT NOT NULL DEFAULT 'batch'   -- 'batch', or 'timeout' = NC: no new batch in time
 );
 CREATE INDEX IF NOT EXISTS idx_batches_ts ON batches(ts);
 """
@@ -51,6 +53,9 @@ def _connect() -> sqlite3.Connection:
 def init_db() -> None:
     with _lock, closing(_connect()) as conn:
         conn.executescript(_SCHEMA)
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(batches)")}
+        if "kind" not in cols:          # database made before the batch timer existed
+            conn.execute("ALTER TABLE batches ADD COLUMN kind TEXT NOT NULL DEFAULT 'batch'")
         conn.commit()
 
 
@@ -60,13 +65,13 @@ def _iso(dt: datetime) -> str:
 
 def record_batch(run_id: str, source: str, batch_no: int, pads_in: int, pulled: int,
                  leftover: int, result: str, reason: str, snapshot: str | None,
-                 ts: datetime | None = None) -> None:
+                 ts: datetime | None = None, kind: str = "batch") -> None:
     with _lock, closing(_connect()) as conn:
         conn.execute(
-            "INSERT INTO batches (run_id, source, batch_no, ts, pads_in, pulled, leftover, result, reason, snapshot)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO batches (run_id, source, batch_no, ts, pads_in, pulled, leftover, result, reason,"
+            " snapshot, kind) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (run_id, source, batch_no, _iso(ts or datetime.now()), pads_in, pulled, leftover,
-             result, reason, snapshot),
+             result, reason, snapshot, kind),
         )
         conn.commit()
 
@@ -120,13 +125,19 @@ def _average(buckets: list[dict], n: int) -> list[dict]:
 
 
 def totals(batches: list[dict]) -> dict:
-    n = len(batches)
-    nc = sum(1 for b in batches if b["result"] == "NC")
+    """batches/ok/nc_batches count real batches only; nc also counts the
+    'no new batch in time' NCs (timeouts), which are not batches."""
+    real = [b for b in batches if b.get("kind", "batch") == "batch"]
+    n = len(real)
+    nc_batches = sum(1 for b in real if b["result"] == "NC")
+    timeouts = len(batches) - n
     return {
         "batches": n,
-        "ok": n - nc,
-        "nc": nc,
-        "nc_rate": round(100 * nc / n, 1) if n else 0.0,
+        "ok": n - nc_batches,
+        "nc": nc_batches + timeouts,
+        "nc_batches": nc_batches,
+        "timeouts": timeouts,
+        "nc_rate": round(100 * nc_batches / n, 1) if n else 0.0,
         "pads": sum(b["pads_in"] for b in batches),
         "pulled": sum(b["pulled"] for b in batches),
         "left": sum(b["leftover"] for b in batches),

@@ -32,3 +32,8 @@ runs/**/val_batch*.jpg
 nc_sim*.mp4
 annotated*.mp4
 batches*.csv
+
+# Training dataset (client footage frames)
+pad_pull_dataset/
+*.mov
+*.mkv

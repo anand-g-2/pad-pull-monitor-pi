@@ -31,6 +31,7 @@ CAMERA_FILE = PROJECT_DIR / "camera.json"
 
 CAMERA_BACKEND = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
 CAMERA_WIDTH, CAMERA_HEIGHT = 1920, 1080
+CAMERA_FPS = 15                        # requested on Linux; the line camera is recorded at 15 fps
 PROBE_MAX_INDEX = 6
 
 TEST_VIDEO: str | None = None          # set by app.py --test-video
@@ -49,6 +50,7 @@ class PacedCapture:
         self.path, self.cap = path, cv2.VideoCapture(path)
         self.fps = self.cap.get(cv2.CAP_PROP_FPS) or 15.0
         self._next = time.perf_counter()
+        self._frames = 0                 # frames delivered, across loops
 
     def isOpened(self):
         return self.cap.isOpened()
@@ -63,7 +65,14 @@ class PacedCapture:
             self.cap.release()
             self.cap = cv2.VideoCapture(self.path)
             ok, frame = self.cap.read()
+        self._frames += ok
         return ok, frame
+
+    def timestamp(self) -> float:
+        """Video time of the last frame read, in seconds. Keeps counting up when
+        the video loops, and stays right even when the reader falls behind real
+        time (the Pi can't decode 1080p at full speed while the model runs)."""
+        return self._frames / self.fps
 
     def get(self, prop):
         return self.cap.get(prop)
@@ -77,11 +86,26 @@ def open_camera(index: int):
         return PacedCapture(TEST_VIDEO)
     cap = cv2.VideoCapture(index, CAMERA_BACKEND)
     if cap.isOpened():
-        # size first, then MJPG: DirectShow ignores MJPG set before the size
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)   # newest frame, not a backlog (ignored by some drivers)
+        mjpg = cv2.VideoWriter_fourcc(*"MJPG")
+        if sys.platform == "win32":
+            # size first, then MJPG: DirectShow ignores MJPG set before the size
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+            cap.set(cv2.CAP_PROP_FOURCC, mjpg)
+        else:
+            # V4L2 (Raspberry Pi): MJPG first, then size and rate. In the other
+            # order the driver picks the 1080p raw-YUYV mode (5 fps over USB 2)
+            # and keeps that slow rate after switching to MJPG: 2.5 fps measured
+            # on the Pi, vs 15 fps this way.
+            cap.set(cv2.CAP_PROP_FOURCC, mjpg)
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+            cap.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
+            # No BUFFERSIZE=1 here: with a single V4L2 buffer the camera waits for
+            # each read and the rate halves (7.5 fps measured). The runner's
+            # LatestFrameReader already keeps only the newest frame.
+        if sys.platform == "win32":
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)   # newest frame, not a backlog
     return cap
 
 

@@ -9,6 +9,7 @@ Backend for the Calibration tab:
 roi.json keeps the format monitor.py / draw_roi.py already read: "polygon" is a
 list of [x, y] fractions of the frame (0..1). Every save also keeps:
   * a timestamped copy of the previous roi.json in roi_backups/
+  * set the batch timer: usual time between batches + tolerance (batch_timer.json)
   * roi_reference.jpg, the frame the ROI was drawn on, so you can later check
     whether the camera has moved
 """
@@ -23,7 +24,7 @@ import cv2
 from flask import Blueprint, Response, jsonify, request
 
 from . import camera, camera_session
-from .runner import PROJECT_DIR, runner
+from .runner import BATCH_TIMER_FILE, PROJECT_DIR, load_batch_timer, runner
 
 calibration_bp = Blueprint("calibration", __name__)
 
@@ -141,6 +142,31 @@ def capture():
 
 
 # ----------------------------------------------------------------- ROI
+@calibration_bp.route("/batch-timer", methods=["GET"])
+def get_batch_timer():
+    return jsonify(load_batch_timer())
+
+
+@calibration_bp.route("/batch-timer", methods=["POST"])
+def save_batch_timer():
+    """No camera needed, so this works while monitoring runs; the new limit
+    then applies from the next batch detection."""
+    body = request.get_json(silent=True) or {}
+    try:
+        interval, tolerance = float(body["interval_s"]), float(body["tolerance_s"])
+    except (KeyError, TypeError, ValueError):
+        return jsonify(error="enter both times as numbers of seconds"), 400
+    if not 1 <= interval <= 3600:
+        return jsonify(error="the time between batches must be 1-3600 seconds"), 400
+    if not 0 <= tolerance <= 3600:
+        return jsonify(error="the tolerance must be 0-3600 seconds"), 400
+    data = {"interval_s": round(interval, 1), "tolerance_s": round(tolerance, 1),
+            "saved_at": datetime.now().isoformat(sep=" ", timespec="seconds")}
+    BATCH_TIMER_FILE.write_text(json.dumps(data, indent=1))
+    runner.apply_batch_timer(data["interval_s"], data["tolerance_s"])
+    return jsonify(load_batch_timer())
+
+
 @calibration_bp.route("/roi", methods=["GET"])
 def get_roi():
     return jsonify(load_roi_info())
